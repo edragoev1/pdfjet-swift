@@ -75,6 +75,8 @@ public class TextFrame : Drawable {
     private var rowLine: TextLine?
     private var spacingLine: TextLine?  // The text line that set nextBaseline, for rowLine
     private var rowTallest: TextLine?   // The tallest text line of the row drawn last
+    private var baseLine: TextLine?     // The paragraph's main text: its text line of the most characters
+    private var baseOf: Paragraph?      // The paragraph of baseLine
     private var nextBaseline: Float = 0.0
     private var startsParagraph = false     // The next row starts a paragraph
     private var rowBottom: Float = 0.0      // The bottom of the last row drawn
@@ -211,7 +213,8 @@ public class TextFrame : Drawable {
         return self
     }
 
-    /// Sets the border color as a 0xRRGGBB value and draws a border around this text frame. Color.transparent removes the border.
+    /// Sets the border color as a 0xRRGGBB value and draws a border around this text frame. Color.transparent removes
+    /// the border.
     @discardableResult
     public func setBorderColor(_ color: Int32) -> TextFrame {
         if color == Color.transparent {
@@ -321,11 +324,33 @@ public class TextFrame : Drawable {
     ///
     @discardableResult
     public func drawOn(_ page: Page?) -> [Float] {
+        return flow(page, page == nil)
+    }
+
+    ///
+    /// Skips the text that fits in this frame: goes past it as drawOn(page)
+    /// does, drawing nothing, so that the next drawOn or skip goes on after it.
+    /// With setHeight and hasMoreText it tells how much of the text a column of
+    /// a height takes: for columns of one height, the text shared out evenly
+    /// among them, the shortest height at which none is left.
+    ///
+    /// - Returns: what drawOn returns.
+    ///
+    @discardableResult
+    public func skip() -> [Float] {
+        return flow(nil, false)
+    }
+
+    // The text drawn on the page, or with none only placed; kept, where the
+    // frame started, when measured
+    private func flow(_ page: Page?, _ measured: Bool) -> [Float] {
         if !x.isFinite || !y.isFinite || !w.isFinite || !h.isFinite {
             // No word is placed at NaN, and the frame hung (the review of 30
             // October 2026)
             if let page = page {
                 page.pdf.fail("The text frame's location and size must be numbers, not NaN or infinite.")
+            }
+            if !measured {
                 paragraphIndex = paragraphs.count   // No more text to ask for
             }
             return [x + w, y]
@@ -335,7 +360,7 @@ public class TextFrame : Drawable {
         let continued = startLine > 0 || tokens != nil
         // Measured, not drawn, so the text is kept: held only then, as for
         // every frame it made the words copied at the first change
-        let startTokens = (page == nil) ? tokens : nil
+        let startTokens = measured ? tokens : nil
         let startToken = tokenIndex
 
         elementParagraph = nil
@@ -358,7 +383,7 @@ public class TextFrame : Drawable {
             rect.drawOn(page)
         }
 
-        if page == nil {
+        if measured {
             paragraphIndex = startParagraph
             lineIndex = startLine
             tokens = startTokens
@@ -390,6 +415,10 @@ public class TextFrame : Drawable {
                 if !rowOpen && !openRow(textLine) {
                     drawRow(page, false)
                     return max(bottom, rowBottom)
+                }
+                if lineIndex == 0 && baseOf !== paragraph {
+                    baseLine = TextFrame.mainText(paragraph)
+                    baseOf = paragraph
                 }
                 if tokens == nil {
                     if lineIndex == 0 {
@@ -433,7 +462,13 @@ public class TextFrame : Drawable {
             rowOpen = false
             if let lastLine = paragraph.lines.last {
                 // The next paragraph starts below the descent of this one, after the gap.
-                nextBaseline = yText + lastLine.font!.getDescent(lastLine.fontSize)
+                var descent = lastLine.font!.getDescent(lastLine.fontSize)
+                // A larger text in the last row: the next paragraph under its
+                // descent, the deeper
+                if let tallest = tallerThanBase() {
+                    descent = max(descent, tallest.font!.getDescent(tallest.fontSize))
+                }
+                nextBaseline = yText + descent
                 startsParagraph = true
             }
             paragraphIndex += 1
@@ -828,11 +863,50 @@ public class TextFrame : Drawable {
 
     // Sets the baseline of the next row in the paragraph: below the row drawn
     // last by its tallest text, as a row is as tall as its tallest text, or by
-    // the text line when the row had no text.
+    // the text line when the row had no text. When the tallest text is larger
+    // than the paragraph's main text, only the part of its advance under the
+    // baseline counts, and then the main text's ascent: a large word makes
+    // its own row taller, not the rows after it.
     private func spaceAfterRow(_ textLine: TextLine) {
+        if let taller = tallerThanBase(), let base = baseLine {
+            // Never less than the main text's own: a word a little taller
+            // in a font of less descent does not bring the next row closer
+            let below: Float = max(
+                lineAdvance(taller) - taller.font!.getAscent(taller.fontSize),
+                lineAdvance(base) - base.font!.getAscent(base.fontSize))
+            let rise: Float = below + base.font!.getAscent(base.fontSize)
+            nextBaseline = yText + rise
+            spacingLine = base
+            return
+        }
         let tallest = rowTallest ?? textLine
         nextBaseline = yText + lineAdvance(tallest)
         spacingLine = tallest
+    }
+
+    // The row's tallest text line when its ascent is above that of the
+    // paragraph's main text, or nil.
+    private func tallerThanBase() -> TextLine? {
+        guard let t = rowTallest, let b = baseLine, let p = baseOf,
+              p.lines.contains(where: { $0 === t }) else {
+            return nil
+        }
+        return t.font!.getAscent(t.fontSize) > b.font!.getAscent(b.fontSize) ? t : nil
+    }
+
+    // The paragraph's text line of the most characters (code points), the
+    // first of them.
+    private static func mainText(_ paragraph: Paragraph) -> TextLine? {
+        var best: TextLine? = nil
+        var most = 0
+        for line in paragraph.lines {
+            let n = line.text?.unicodeScalars.count ?? 0
+            if best == nil || n > most {
+                best = line
+                most = n
+            }
+        }
+        return best
     }
 
     // How far the baseline of the next row is below the text line's: its height

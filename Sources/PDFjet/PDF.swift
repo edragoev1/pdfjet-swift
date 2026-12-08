@@ -70,7 +70,8 @@ public final class PDF {
         var result = descriptions
         for (i, description) in result.enumerated() {
             guard let schemas = description.range(of: "<pdfaExtension:schemas>"),
-                    let bag = description.range(of: "<rdf:Bag>", range: schemas.upperBound..<description.endIndex) else {
+                    let bag = description.range(of: "<rdf:Bag>",
+                    range: schemas.upperBound..<description.endIndex) else {
                 continue
             }
             result[i] = String(description[..<bag.upperBound]) + "\n" + String(pdfUASchema.dropLast())
@@ -128,7 +129,7 @@ public final class PDF {
     // The digits of the number append(Int) writes, the most an Int has and its sign.
     private var digits = [UInt8](repeating: 0, count: 20)
     private var objOffset = [Int]()
-    private var producer = "PDFjet v9.2.1"
+    private var producer = "PDFjet 9.2.3"
     private var title: String?
     private var author: String?
     private var subject: String?
@@ -282,7 +283,8 @@ public final class PDF {
     /// Please note: PDF/A compliance requires all fonts to be embedded in the PDF.
     ///
     /// - Parameter os: the associated output stream.
-    /// - Parameter compliance: must be: Compliance.PDF_UA_1, Compliance.PDF_A_1A to Compliance.PDF_A_3B, or Compliance.PDF_A_3A_UA_1, which is both PDF/A-3a and PDF/UA-1
+    /// - Parameter compliance: must be: Compliance.PDF_UA_1, Compliance.PDF_A_1A to Compliance.PDF_A_3B, or
+    ///   Compliance.PDF_A_3A_UA_1, which is both PDF/A-3a and PDF/UA-1
     ///
     public init(_ os: OutputStream, _ compliance: Compliance) {
         os.open()
@@ -394,7 +396,8 @@ public final class PDF {
     func checkPDFA1Size(_ count: Int, _ limit: Int, _ what: String) {
         if isPDFA1() && count > limit {
             let kind = (limit == PDF.MAX_PDFA1_DICT_ENTRIES) ? "a dictionary" : "an array"
-            fail("PDF/A-1 limits \(kind) to \(limit) entries, and \(what) has \(count): make the document PDF/A-2 or PDF/A-3.")
+            fail(
+                    "PDF/A-1 limits \(kind) to \(limit) entries, and \(what) has \(count): make the document PDF/A-2 or PDF/A-3.")
         }
     }
 
@@ -949,7 +952,9 @@ public final class PDF {
             for role in roleMapOfCompliance() where role.0 == element.structure {
                 roles.insert(role.0)
             }
-            append("<<\n/Type /StructElem /S /")
+            // /Type /StructElem is optional, and left out: 18 bytes of each
+            // element, a tenth of a large tagged table (7 December 2026)
+            append("<</S /")
             append(element.structure!)
             append("\n/P ")
             if let parentObjNumber = element.parent?.objNumber ?? element.parentObjNumber {
@@ -999,6 +1004,14 @@ public final class PDF {
                     } else {
                         append(mcid)
                     }
+                }
+                // The kids not drawn among them follow, like the P of a table
+                // cell's text on the next page, which were left out of the tree
+                let listed = Set(element.mcids.filter { $0 < 0 }.map { -$0 })
+                for kid in element.kids where !listed.contains(kid) {
+                    append(Token.space)
+                    append(kid)
+                    append(" 0 R")
                 }
                 append("]\n")
             } else if !element.kids.isEmpty {
