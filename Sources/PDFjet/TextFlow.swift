@@ -36,8 +36,6 @@ public class TextFlow {
     // One thing added to the flow: paragraphs, an image or a space.
     private struct Item {
         var paragraphs = [Paragraph]()
-        var gap: Float = 0.0
-        var hasGap = false
         var image: Image? = nil
         var alignment = Alignment.LEFT
         var space: Float = 0.0
@@ -114,16 +112,16 @@ public class TextFlow {
     }
 
     ///
-    /// Adds paragraphs with gap points between them, which flow across pages as
-    /// the text of a TextFrame does.
+    /// Adds paragraphs, which flow across pages as the text of a TextFrame does,
+    /// one empty line between them: the lines of a TextFrame are on a grid, and
+    /// one line of it separates the paragraphs.
     ///
     /// - Parameter paragraphs: the paragraphs to add.
-    /// - Parameter gap: the space between two paragraphs, in points.
     /// - Returns: this flow.
     ///
     @discardableResult
-    public func add(_ paragraphs: [Paragraph], _ gap: Float) -> TextFlow {
-        items.append(Item(paragraphs: paragraphs, gap: gap, hasGap: true))
+    public func add(_ paragraphs: [Paragraph]) -> TextFlow {
+        items.append(Item(paragraphs: paragraphs))
         return self
     }
 
@@ -233,7 +231,7 @@ public class TextFlow {
                 y += image.getHeight()
                 atTop = false
             } else {
-                var needed = firstLineHeight(item.paragraphs)
+                var needed = TextFrame.firstRowHeight(item.paragraphs, width)
                 if needed == 0.0 {
                     continue    // No text to draw
                 }
@@ -276,11 +274,7 @@ public class TextFlow {
 
     // A text frame of the paragraphs of the item, as wide as the text.
     private func frame(_ item: Item, _ width: Float) -> TextFrame {
-        let frame = TextFrame(item.paragraphs).setWidth(width)
-        if item.hasGap {
-            frame.setParagraphGap(item.gap)
-        }
-        return frame
+        return TextFrame(item.paragraphs).setWidth(width)
     }
 
     // The height of the paragraphs of the item, all of them drawn in one frame.
@@ -323,7 +317,7 @@ public class TextFlow {
                 }
                 return total + h
             } else {
-                let line = firstLineHeight(item.paragraphs)
+                let line = TextFrame.firstRowHeight(item.paragraphs, width)
                 if line > 0.0 && whole && item.paragraphs.count == 1 && isHeading(item.paragraphs[0]) {
                     total += textHeight(item, width)
                 } else if line > 0.0 {
@@ -364,17 +358,6 @@ public class TextFlow {
         if image.getHeight() > height {
             image.resizeHeight(height)
         }
-    }
-
-    // The height of the first line of the paragraphs, its ascent and descent,
-    // which a TextFrame places at its top; 0 when they have no text.
-    private func firstLineHeight(_ paragraphs: [Paragraph]) -> Float {
-        for paragraph in paragraphs {
-            if let line = paragraph.lines.first, let font = line.font {
-                return font.getAscent(line.fontSize) + font.getDescent(line.fontSize)
-            }
-        }
-        return 0.0
     }
 
     // Whether the paragraph is a heading, StructElem.H1 to H6.

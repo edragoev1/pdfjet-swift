@@ -508,7 +508,7 @@ public class Markdown {
     // its page by its first, and without the space a heading and a table
     // that fit by less than it were measured together and drawn apart.
     private func headingHeight(_ block: MarkdownParser.Block, _ width: Float) -> Float {
-        let frame = TextFrame([headingParagraph(block)]).setParagraphGap(0.0)
+        let frame = TextFrame([headingParagraph(block)])
         frame.setLocation(0.0, 0.0).setWidth(width).setHeight(bottom - marginTop)
         frame.drawOn(nil)
         return frame.getTextBottom() + size() * 0.25
@@ -532,7 +532,7 @@ public class Markdown {
 
     // The height of a paragraph's text at the width.
     private func paragraphHeight(_ text: String, _ width: Float) -> Float {
-        let frame = TextFrame([markup.paragraph(text)]).setParagraphGap(0.0)
+        let frame = TextFrame([markup.paragraph(text)])
         frame.setLocation(0.0, 0.0).setWidth(width).setHeight(bottom - marginTop)
         frame.drawOn(nil)
         return frame.getTextBottom()
@@ -591,8 +591,8 @@ public class Markdown {
         if paragraph.lines.isEmpty {
             return
         }
-        ensure(Markdown.firstLineHeight(paragraph))
-        let frame = TextFrame([paragraph]).setParagraphGap(0.0)
+        ensure(TextFrame.firstRowHeight([paragraph], width))
+        let frame = TextFrame([paragraph])
         frame.setLocation(x, y).setWidth(width).setHeight(bottom - y)
         frame.drawOn(page)
         while frame.hasMoreText() {
@@ -602,16 +602,6 @@ public class Markdown {
         }
         y = paragraph.getY2()
         atTop = false
-    }
-
-    private static func firstLineHeight(_ paragraph: Paragraph) -> Float {
-        var height: Float = 0.0
-        for line in paragraph.lines {
-            if let font = line.font {
-                height = max(height, font.getBodyHeight(line.fontSize))
-            }
-        }
-        return height
     }
 
     // A heading, larger than the text, which keeps a line of the text after
@@ -914,7 +904,7 @@ public class Markdown {
             return      // Its table starts under it, after a heading that keeps them
         }
         let room = bottom - marginTop
-        let frame = TextFrame([markup.paragraph(paragraph.text!)]).setParagraphGap(0.0)
+        let frame = TextFrame([markup.paragraph(paragraph.text!)])
         frame.setLocation(x, y + gap).setWidth(width).setHeight(room)
         frame.drawOn(nil)
         let needed = (frame.getTextBottom() - y) + size() * 0.75 + tableOf(table, width).getTotalHeight()
@@ -965,10 +955,53 @@ public class Markdown {
         table.setHeaderRowStyle(bold, 0x000000, Markdown.TABLE_HEADER_BACKGROUND)
         table.setCellBorderColor(0xC8CCD2)
         table.autoAdjustColumnWidths()
-        if fullWidthTables || table.getWidth() > width {
+        if table.getWidth() > width {
+            Markdown.shrinkColumns(table, rows, width)
+        } else if fullWidthTables {
             table.fitToWidth(width)
         }
         return table
+    }
+
+    // Makes a table wider than the width as wide as it: each column keeps the
+    // width of its longest word, and gives up a share of the rest of its width
+    // by how much of it it has. The columns were all narrowed by the same
+    // share, and a column of short text, as a number or a time, beside one of
+    // long text was narrowed below its words, one letter a line (the PDF of a
+    // script, 11 December 2026). When the longest words take more than the
+    // width, the columns are narrowed by the same share, as they were.
+    private static func shrinkColumns(_ table: Table, _ rows: [[Cell]], _ width: Float) {
+        let columns = rows[0].count
+        var natural = [Float](repeating: 0, count: columns)
+        var least = [Float](repeating: 0, count: columns)
+        for i in 0..<columns {
+            natural[i] = table.getColumnWidth(i)
+        }
+        for row in rows {
+            for i in 0..<min(row.count, columns) {
+                let cell = row[i]
+                let padding = cell.getLeftPadding() + cell.getRightPadding()
+                for word in (cell.text ?? "").splitOnWhitespace() {
+                    let w = cell.font.stringWidth(cell.fallbackFont, cell.fontSize, word) + padding
+                    least[i] = max(least[i], min(w, natural[i]))
+                }
+            }
+        }
+        var naturalSum: Float = 0
+        var leastSum: Float = 0
+        for i in 0..<columns {
+            naturalSum += natural[i]
+            leastSum += least[i]
+        }
+        if leastSum >= width {
+            table.fitToWidth(width)
+            return
+        }
+        let room = width - leastSum
+        let stretch = naturalSum - leastSum
+        for i in 0..<columns {
+            table.setColumnWidth(i, least[i] + (natural[i] - least[i]) * room / stretch)
+        }
     }
 
     // The font of a cell: the font of its emphasis when the whole of its text

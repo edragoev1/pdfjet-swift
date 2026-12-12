@@ -37,7 +37,7 @@ public class SVGImage : Drawable {
     // or as a marker, which are not drawn inside themselves; the rules of its
     // style sheet, the states of the elements open, and whether the svg
     // element of the document is still to come.
-    private var ids = [[UInt8]: PDFjetXMLNode]()
+    private(set) var ids = [[UInt8]: PDFjetXMLNode]()
     private var clipShapes = [SVGPath]()
     private var reusing = Set<ObjectIdentifier>()
     private var drawing = Set<ObjectIdentifier>()   // The element being drawn and those it is in
@@ -50,6 +50,7 @@ public class SVGImage : Drawable {
     private var switchOf = [ObjectIdentifier: Switch]()
     private var testOf = [ObjectIdentifier: Switch]()
     private var switches = [Switch]()
+    private var shadingPieces = 0   // The pieces of the shadings of its gradients, MAX_IMAGE_PIECES at most
     private var rules = SVGStyleSheet()
     private var stack = [SVGState]()
     private var root = true
@@ -137,8 +138,14 @@ public class SVGImage : Drawable {
      * Plex Sans for sans-serif, Helvetica, Arial and the like, IBM Plex Serif
      * for serif, Times and the like, Cascadia Mono for monospace, Courier and
      * the like, regular, semibold or bold, upright or italic, as the
-     * font-family, font-weight and font-style of the text ask. A gradient is
-     * drawn in the mean color of its stops. The width, height, viewBox and preserveAspectRatio of the <svg> element
+     * font-family, font-weight and font-style of the text ask. A
+     * linearGradient or radialGradient fill is drawn as a gradient of the PDF,
+     * a shading, with its stops, gradientUnits, gradientTransform,
+     * spreadMethod and the attributes and stops it takes by href; stops of
+     * different opacities fade it, through a soft mask (opaque in PDF/A-1,
+     * which has no transparency), and a gradient stroke or text is drawn in
+     * the mean color of its stops. The width, height,
+     * viewBox and preserveAspectRatio of the <svg> element
      * give the size of the image, and what is drawn outside it is cut off, as
      * a browser does, and so is what a <symbol>, a <marker> or a nested <svg> draws
      * outside its viewport, unless its overflow is visible or auto.
@@ -205,6 +212,7 @@ public class SVGImage : Drawable {
         }
         var svg = SVGState()
         svg.paints = try gradientColors()
+        svg.gradients = try readGradients()
         stack = [svg]
         try draw(document, false)
         try processPaths(paths)
@@ -284,14 +292,14 @@ public class SVGImage : Drawable {
         return stops
     }
 
-    private static func isGradient(_ node: PDFjetXMLNode) -> Bool {
+    static func isGradient(_ node: PDFjetXMLNode) -> Bool {
         let name = node.getLocalName()
         return name == "linearGradient" || name == "radialGradient"
     }
 
     // Returns the id that the href of an element names, #id, with or without
     // the xlink prefix, or nil.
-    private static func href(_ node: PDFjetXMLNode) -> String? {
+    static func href(_ node: PDFjetXMLNode) -> String? {
         var href: String?
         for (name, value) in node.getAttributes() {
             if name == "href" || href == nil && localName(name) == "href" {
@@ -378,6 +386,12 @@ public class SVGImage : Drawable {
     // the rules of a <style> element apply from its end. An element that is
     // used, by a use element or as a marker, is drawn even where it is a
     // template, as a symbol or a marker is.
+    // draw calls itself for each element in another, up to MAX_DEPTH deep, so
+    // the state of an element and the work done with it are in the functions
+    // it calls, whose frames are gone when it goes on to the children. A frame
+    // of draw that held them took 10 KB of stack in a debug build, and an SVG
+    // of 45 nested elements stopped a debug build on a thread of 512 KB, the
+    // size of the threads other than the main one on macOS (11 December 2026).
     private func draw(_ node: PDFjetXMLNode, _ used: Bool) throws {
         if stack.count > SVGImage.MAX_DEPTH {
             throw SVGImage.depthError()
@@ -387,6 +401,39 @@ public class SVGImage : Drawable {
             drawing.remove(ObjectIdentifier(node))
         }
         let name = node.getLocalName()
+        let values = try enter(node, name, used)
+        defer {
+            stack.removeLast()
+        }
+
+        if name == "text" {
+            if !stack[stack.count - 1].hidden {
+                try addText(node, stack[stack.count - 1], values)
+            }
+            return
+        }
+        if name == "use" {
+            try drawUse(node, values)
+            return
+        }
+        try drawShape(name, values)
+
+        if name == "switch" {
+            try drawSwitch(node)
+        } else {
+            for child in node.getChildren() {
+                try draw(child, false)
+            }
+        }
+        if name == "style" {
+            rules.addElement(node)
+        }
+    }
+
+    // Puts the state of the element, from its parent's and its attributes, on
+    // the stack, and returns its attributes.
+    @inline(never)
+    private func enter(_ node: PDFjetXMLNode, _ name: String, _ used: Bool) throws -> [String: String] {
         if !reusing.isEmpty {
             try countReused()
             try countAttributes(node)
@@ -437,36 +484,34 @@ public class SVGImage : Drawable {
             }
         }
         stack.append(state)
-        defer {
+        return values
+    }
+
+    @inline(never)
+    private func drawUse(_ node: PDFjetXMLNode, _ values: [String: String]) throws {
+        let state = stack[stack.count - 1]
+        // A use of an element being drawn, one the use is in, is a
+        // circular reference, which SVG 1.1 section 5.6 makes an error,
+        // and is not drawn.
+        if let target = SVGImage.href(node).flatMap({ ids[Array($0.utf8)] }), !state.hidden,
+                !reusing.contains(ObjectIdentifier(target)), !drawing.contains(ObjectIdentifier(target)) {
+            // The element is drawn as a child of the use element, moved
+            // by its x and y.
+            var parent = state
+            parent.matrix = SVGState.multiply(state.matrix, [
+                    1.0, 0.0, 0.0, 1.0, SVGImage.number(values, "x"), SVGImage.number(values, "y")])
+            stack.append(parent)
+            reusing.insert(ObjectIdentifier(target))
+            useSize = (values["width"] ?? "", values["height"] ?? "")
+            try draw(target, true)
+            reusing.remove(ObjectIdentifier(target))
             stack.removeLast()
         }
+    }
 
-        if name == "text" {
-            if !state.hidden {
-                try addText(node, state, values)
-            }
-            return
-        }
-        if name == "use" {
-            // A use of an element being drawn, one the use is in, is a
-            // circular reference, which SVG 1.1 section 5.6 makes an error,
-            // and is not drawn.
-            if let target = SVGImage.href(node).flatMap({ ids[Array($0.utf8)] }), !state.hidden,
-                    !reusing.contains(ObjectIdentifier(target)), !drawing.contains(ObjectIdentifier(target)) {
-                // The element is drawn as a child of the use element, moved
-                // by its x and y.
-                var parent = state
-                parent.matrix = SVGState.multiply(state.matrix, [
-                        1.0, 0.0, 0.0, 1.0, SVGImage.number(values, "x"), SVGImage.number(values, "y")])
-                stack.append(parent)
-                reusing.insert(ObjectIdentifier(target))
-                useSize = (values["width"] ?? "", values["height"] ?? "")
-                try draw(target, true)
-                reusing.remove(ObjectIdentifier(target))
-                stack.removeLast()
-            }
-            return
-        }
+    @inline(never)
+    private func drawShape(_ name: String, _ values: [String: String]) throws {
+        var state = stack[stack.count - 1]
         let operations = try SVGImage.shapeOperations(name, values)
         var count = reusing.isEmpty ? 0 : operations.count
         if !state.hidden && !operations.isEmpty {
@@ -486,17 +531,6 @@ public class SVGImage : Drawable {
         addPath(state, operations)
         if let vertices = vertices {
             try drawMarkers(state, vertices)
-        }
-
-        if name == "switch" {
-            try drawSwitch(node)
-        } else {
-            for child in node.getChildren() {
-                try draw(child, false)
-            }
-        }
-        if name == "style" {
-            rules.addElement(node)
         }
     }
 
@@ -790,6 +824,18 @@ public class SVGImage : Drawable {
         path.stroke = state.strokeCurrent ? state.color : state.stroke
         path.fillAlpha = state.drawnFillAlpha()
         path.strokeAlpha = state.drawnStrokeAlpha()
+        // A fill of a gradient: its shading, or its one color, at the opacity of
+        // its stops, in the space of the shape as it is before it is moved
+        if let gradient = state.fillGradient, !state.fillCurrent, path.fill != Color.transparent {
+            if let f = gradient.fill(state, operations, &shadingPieces) {
+                if f.solid {
+                    path.fill = f.color
+                } else {
+                    path.gradient = f
+                }
+                path.fillAlpha = Float(Double(path.fillAlpha) * f.alpha)
+            }
+        }
         if path.fillAlpha == 0.0 {
             path.fill = Color.transparent
         }
@@ -1275,6 +1321,7 @@ public class SVGImage : Drawable {
         // The marker inherits from the svg element, not from the path.
         var base = SVGState()
         base.paints = state.paints
+        base.gradients = state.gradients
         base.clips = state.clips
         base.choices = state.choices
         base.matrix = m
@@ -1537,6 +1584,15 @@ public class SVGImage : Drawable {
                         m[0]*ax, m[1]*ay, m[2]*ax, m[3]*ay,
                         (m[4] - Double(box[0]))*ax + ox, (m[5] - Double(box[1]))*ay + oy]
             }
+            if let gradient = path.gradient {
+                var v = [Double(w / box[2]), 0.0, 0.0, Double(h / box[3]),
+                        -Double(box[0] * (w / box[2])), -Double(box[1] * (h / box[3]))]
+                if uniform {
+                    v = [Double(sx), 0.0, 0.0, Double(sy),
+                            Double(-box[0]*sx) + Double(tx), Double(-box[1]*sy) + Double(ty)]
+                }
+                gradient.matrix = SVGState.multiply(v, gradient.matrix)
+            }
             for op in path.operations {
                 if uniform {
                     op.x = (op.x - box[0])*sx + tx
@@ -1596,6 +1652,10 @@ public class SVGImage : Drawable {
                 let m = text.matrix
                 let f = Double(factor)
                 text.matrix = [m[0]*f, m[1]*f, m[2]*f, m[3]*f, m[4]*f, m[5]*f]
+            }
+            if let gradient = path.gradient {
+                let f = Double(factor)
+                gradient.matrix = SVGState.multiply([f, 0.0, 0.0, f, 0.0, 0.0], gradient.matrix)
             }
             for op in path.operations {
                 op.x1 *= factor
@@ -1786,7 +1846,9 @@ public class SVGImage : Drawable {
 
         for pass in 0..<2 {
             let strokePass = (pass == 0) == path.strokeFirst
-            if !strokePass && fill {
+            if !strokePass && fill && path.gradient != nil {
+                fillGradient(path, page)
+            } else if !strokePass && fill {
                 page.setBrushColor(path.fill)
                 appendOperations(path.operations, page, false)
                 if path.evenOdd {
@@ -1809,6 +1871,61 @@ public class SVGImage : Drawable {
         if state {
             page.restoreGraphicsState()
         }
+    }
+
+    // Fills the path with its gradient: the shading painted inside the path as
+    // a clip, in the space of the gradient's coordinates, which the matrix
+    // takes to the image's and cm to the page's.
+    private func fillGradient(_ path: SVGPath, _ page: Page) {
+        let m = path.gradient!.matrix
+        let values = [
+            Float(m[0]), Float(-m[1]), Float(m[2]), Float(-m[3]),
+            Float(m[4] + Double(x)), Float(Double(page.height) - Double(y) - m[5]),
+        ]
+        var cm = [UInt8]()
+        cm.reserveCapacity(96)
+        for (i, v) in values.enumerated() {
+            if !FastFloat.isWritable(v) {
+                page.pdf.fail(FastFloat.NOT_WRITABLE)
+                return
+            }
+            if i < 4 {
+                cm.append(contentsOf: FastFloat.toPreciseByteArray(v))
+            } else {
+                FastFloat.append(v, to: &cm)
+            }
+            if i < 5 {
+                cm.append(UInt8(ascii: " "))
+            }
+        }
+        cm.append(contentsOf: " cm\n".utf8)
+        page.saveGraphicsState()
+        // A fade: the shading of the opacities of the stops, painted the same,
+        // is the soft mask of the fill. PDF/A-1 has no transparency, so there the
+        // fill is drawn opaque, as the other paths are.
+        if path.gradient!.mask != "" && !page.pdf.isPDFA1() {
+            if let (x0, y0, x1, y1) = SVGGradient.bounds(path.operations) {
+                let box = [
+                    Float((x0 + Double(x)).rounded(.down)),
+                    Float((Double(page.height) - Double(y) - y1).rounded(.down)),
+                    Float((x1 + Double(x)).rounded(.up)),
+                    Float((Double(page.height) - Double(y) - y0).rounded(.up)),
+                ]
+                let content = String(decoding: cm, as: UTF8.self) + "/Sh1 sh\n"
+                page.append(page.softMaskName(path.gradient!.mask, content, box))
+                page.append(" gs\n")
+            }
+        }
+        appendOperations(path.operations, page, false)
+        if path.evenOdd {
+            page.append("W*\nn\n")
+        } else {
+            page.clipPath()
+        }
+        page.append(cm)
+        page.append(page.shadingName(path.gradient!.shading))
+        page.append(" sh\n")
+        page.restoreGraphicsState()
     }
 
     // Writes the moves, the lines and the curves of the path where the image

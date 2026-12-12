@@ -76,14 +76,31 @@ public class Font {
     // Every character went through useChars and drawsAnyAsAnother, which made
     // a 500-page Greek and Cyrillic text in Swift 30% slower, 113 ms where it
     // took 87 (review #8 of 11 October; found 20 October 2026). Made when a
-    // character other than printable ASCII is first drawn.
-    lazy var sharedGlyph: [Bool] = unicodeToGID.sharedGlyphs()
+    // character other than printable ASCII is first drawn. A glyph a ligature
+    // of the font's GSUB table is drawn with is one of them too, drawn for its
+    // character and for the ligature's letters: the ligature is drawn in a span
+    // of its own text when the character was drawn with the glyph first, as
+    // U+FB01 with the glyph of fi, as in the other ports, which record every
+    // character drawn.
+    lazy var sharedGlyph: [Bool] = {
+        var shared = unicodeToGID.sharedGlyphs()
+        if let ligatures = ligatureTables?.readTables() {
+            for gid in 0..<shared.count where ligatures.isLigature(gid) {
+                shared[gid] = true
+            }
+        }
+        return shared
+    }()
     // Where the marks go, from the GPOS table of the font, read when a mark
     // is first drawn, or nil for a font without one.
     var gpos: GPOS?
     // How far apart pairs of glyphs go, from the GPOS table of the font, read
     // when the kerning is turned on, or nil for a font without one.
     var kernTables: Kerning?
+    // The standard ligatures, from the GSUB table of the font, read when the
+    // ligatures are turned on, or nil for a font without one.
+    var ligatureTables: Ligatures?
+    var ligaturesOn = false
     var cff: Bool = false
     var metrics: [[Int16]]?
     // Tells the font program this font was read from apart from every other,
@@ -508,6 +525,37 @@ public class Font {
         return self
     }
 
+    ///
+    /// Turns the standard ligatures of the font on or off: fi, fl, ffi and the
+    /// others of the liga feature of its GSUB table, drawn as one glyph each
+    /// where the font has one. Off by default, as text that does not ask for
+    /// them is as fast as it was. A font with ligatures measures its text as
+    /// it draws it: stringWidth, getFitChars, the wrapping and the alignment of
+    /// TextLine, TextBlock and the table cells count the ligatures' advances.
+    /// Text copied or searched in the PDF is its letters, as a ligature's
+    /// glyph maps to them. Latin, Greek, Cyrillic and Armenian text is drawn
+    /// with ligatures; the text of other scripts, and of marks the font
+    /// places, is drawn as it was.
+    ///
+    /// - Parameter ligatures: if 'true' the ligatures of this font are drawn.
+    ///
+    @discardableResult
+    public func setLigatures(_ ligatures: Bool) -> Font {
+        // The ligatures are read now, so that measuring text does not change the font
+        if ligatures {
+            ligatureTables?.readTables()
+        }
+        self.ligaturesOn = ligatures
+        return self
+    }
+
+    // Returns true if the font is an embedded font whose ligatures are on and
+    // that has ligatures, from its GSUB table.
+    func ligates() -> Bool {
+        return ligaturesOn && ligatureTables != nil && !isCoreFont && !isCJK &&
+                !ligatureTables!.readTables().lookups.isEmpty
+    }
+
     // Returns true if the font is an embedded font whose kerning is on and
     // that has pairs to kern with, from its GPOS table.
     func kerns() -> Bool {
@@ -519,7 +567,18 @@ public class Font {
     // right to left letter, which shaping places, and for a glyph of no
     // character, as .notdef.
     func glyphKerning(_ first: Int, _ second: Int) -> Int {
-        return kernTables!.glyphPair(first, second)
+        let k = kernTables!
+        if ligaturesOn, let l = ligatureTables {
+            // A ligature's glyph has no character of its own, and is kerned as
+            // the letters it is drawn for are
+            if l.isLigature(first) || l.isLigature(second) {
+                if (k.isKernable(first) || l.isLigature(first)) && (k.isKernable(second) || l.isLigature(second)) {
+                    return k.pair(first, second)
+                }
+                return 0
+            }
+        }
+        return k.glyphPair(first, second)
     }
 
     // Returns the glyph the character is drawn with, or -1 when it is not
@@ -552,13 +611,26 @@ public class Font {
     }
 
     // Returns true if stringWidth of this font sums whole font units, so that
-    // a width can be made of runs: a font read from a .ttf or an .otf.
+    // a width can be made of runs: a font read from a .ttf or an .otf, and,
+    // with its ligatures on, one whose space no ligature takes in, so that
+    // none is drawn across the space where two runs of words are joined.
+    // TextBlock measured the whole line again for each word with them, five
+    // times the time of a text block without (11 December 2026).
     func measuresByRuns() -> Bool {
-        return !isCoreFont && !isCJK
+        if isCoreFont || isCJK {
+            return false
+        }
+        if !ligates() {
+            return true
+        }
+        return !ligatureTables!.readTables().takesIn(drawnGlyph(0x20))
     }
 
     // Returns the run of the text, what stringWidth sums of it.
     func run(_ text: String) -> Run {
+        if let glyphs = ligatedText(text) {
+            return ligatedRun(glyphs)
+        }
         var r = Run()
         for scalar in text.unicodeScalars {
             let codePoint = Int(scalar.value)
@@ -580,6 +652,23 @@ public class Font {
                 r.kerning += glyphKerning(r.last, gid)
             }
             r.last = gid
+        }
+        return r
+    }
+
+    // Returns the run of the glyphs of a text with its ligatures, what
+    // ligatedAdvance sums of them.
+    func ligatedRun(_ glyphs: [LigatedGlyph]) -> Run {
+        var r = Run()
+        let kerned = kerns()
+        for g in glyphs {
+            r.advance += glyphAdvance(g.gid)
+            if r.first < 0 {
+                r.first = g.gid
+            } else if kerned {
+                r.kerning += glyphKerning(r.last, g.gid)
+            }
+            r.last = g.gid
         }
         return r
     }
@@ -668,8 +757,11 @@ public class Font {
     // them, and a Persian ۱ was copied as an Arabic ١ (review of 11 October
     // 2026, #8). The first character drawn with the glyph is kept; the others
     // drawn with it are given their own as actual text, see drawnAsAnother.
+    // A glyph with a ligature's text records no character: it copies as the
+    // ligature's letters, and one drawn with it is drawn in a span of its own,
+    // see drawnAsAnother.
     func useChar(_ c: Int, _ gid: Int) {
-        if let program = program, gid > 0, unicodeToGID[c] == gid {
+        if let program = program, gid > 0, unicodeToGID[c] == gid, program.ligatureTexts[gid] == nil {
             program.chars.use(gid, c)
         }
     }
@@ -681,10 +773,13 @@ public class Font {
             return
         }
         let table = unicodeToGID
+        let ligatureTexts = program.ligatureTexts
         var chars = program.chars
         program.chars = GlyphChars()    // So that chars is not copied when changed
         for (c, gid) in zip(codePoints, gids) where gid > 0 && table[c] == gid {
-            chars.use(gid, c)
+            if ligatureTexts.isEmpty || ligatureTexts[gid] == nil {
+                chars.use(gid, c)
+            }
         }
         program.chars = chars
     }
@@ -698,10 +793,24 @@ public class Font {
     // had three times the spans it needed, its content 27% larger (review of
     // 12 October 2026, T2).
     func drawnAsAnother(_ c: Int) -> Bool {
-        guard let first = program?.chars.first(unicodeToGID[c]) else {
+        guard let program = program else {
             return false
         }
+        let own = unicodeToGID[c]
+        if let text = program.ligatureTexts[own] {
+            return Font.isAnotherText(text, c)
+        }
+        let first = program.chars.first(own)
         return first >= 0 && first != c && !Font.sameLetters(first, c)
+    }
+
+    // Returns true if the text of a ligature's glyph is another than the
+    // character: U+FB01 drawn after "fi" was is drawn as itself, in a span,
+    // and not recorded, or every "fi" drawn copied as U+FB01 (review of 11
+    // December 2026).
+    static func isAnotherText(_ text: String, _ c: Int) -> Bool {
+        let scalars = text.unicodeScalars
+        return scalars.count != 1 || Int(scalars.first!.value) != c
     }
 
     // Returns true if the two characters copy as the same text: the letters of
@@ -715,11 +824,22 @@ public class Font {
     // Returns true if drawnAsAnother is true for one of the characters, in one
     // access to the font's table and the program's.
     func drawsAnyAsAnother(_ codePoints: [Int]) -> Bool {
-        guard let chars = program?.chars, !chars.isEmpty else {
+        guard let program = program else {
+            return false
+        }
+        let ligatureTexts = program.ligatureTexts
+        let chars = program.chars
+        if chars.isEmpty && ligatureTexts.isEmpty {
             return false
         }
         let table = unicodeToGID
         for c in codePoints {
+            if !ligatureTexts.isEmpty, let text = ligatureTexts[table[c]] {
+                if Font.isAnotherText(text, c) {
+                    return true
+                }
+                continue
+            }
             let first = chars.first(table[c])
             if first >= 0, first != c, !Font.sameLetters(first, c) {
                 return true
@@ -769,6 +889,8 @@ public class Font {
                 }
                 previous = c1
             }
+        } else if let glyphs = ligatedText(str!) {
+            width = ligatedAdvance(glyphs)
         } else {
             // The font's tables read once, not for each character, the
             // widths those advanceWidthOf gives
@@ -1009,43 +1131,69 @@ public class Font {
         if size <= 0 {
             return width < 0 ? 0 : str.unicodeScalars.count
         }
-        var w = width * Float(unitsPerEm) / size
+        // In no room nothing fits, not even a character not drawn
+        if width < 0 {
+            return 0
+        }
+        // The characters fit while their width, measured as stringWidth
+        // measures it, in font units summed and then scaled, is no more than
+        // the width: so the text stringWidth measures fits whole in its width.
+        // The width scaled into font units instead was rounded below their sum
+        // at times, and the last character did not fit (the ligature fuzzing of
+        // 11 December 2026: one string in a hundred).
         if isCJK {
-            // Every glyph of a CJK font is as wide as the font size. Int() of a
-            // NaN or infinite width stopped the program (review of 12 October
-            // 2026, R12).
-            // The characters not drawn take no width.
-            let fit = width / size
-            if !(fit > 0) {
+            // Every glyph of a CJK font is as wide as the font size, and the
+            // characters not drawn take no width. In no width, or a width that
+            // is not a number, none fit; a width of 1e30 or an infinity fits
+            // all, counted with no Int() of it, which stopped the program
+            // (review of 12 October 2026, R12).
+            if !(width > 0) {
                 return 0
             }
             let scalars = Array(str.unicodeScalars)
-            if fit >= Float(scalars.count) {
-                return scalars.count
-            }
-            var room = Int(fit)
+            var drawn = 0
             var i = 0
             while i < scalars.count {
                 if !Font.isNotDrawn(scalars[i].value) {
-                    if room == 0 {
+                    if Float(drawn + 1) * size > width {
                         break
                     }
-                    room -= 1
+                    drawn += 1
                 }
                 i += 1
             }
             return i
         }
         if isCoreFont {
-            return getCoreFontFitChars(str, w)
+            return getCoreFontFitChars(str, width)
+        }
+        if ligates() {
+            let scalars = Array(str.unicodeScalars)
+            if let glyphs = ligatedScalars(scalars) {
+                // A ligature fits whole or not at all, with the characters not
+                // drawn after it
+                let kerned = kerns()
+                var units = 0
+                for (i, g) in glyphs.enumerated() {
+                    units += glyphAdvance(g.gid)
+                    if i > 0 && kerned {
+                        units += glyphKerning(glyphs[i - 1].gid, g.gid)
+                    }
+                    if wider(units, width) {
+                        return g.start
+                    }
+                }
+                return scalars.count
+            }
         }
         if kerns() {
-            return getKernedFitChars(str, w)
+            return getKernedFitChars(str, width)
         }
+        var units = 0
         var i = 0
         for scalar in str.unicodeScalars {
-            w -= Float(advanceWidthOf(Int(scalar.value)))
-            if w < 0 {
+            units += advanceWidthOf(Int(scalar.value))
+            if wider(units, width) {
                 break
             }
             i += 1
@@ -1053,12 +1201,19 @@ public class Font {
         return i
     }
 
-    // Returns the number of characters that fit in the width, in font units,
-    // of a kerned font: each with its kerning with the character drawn before
-    // it, as stringWidth measures it. A pair kerned wider takes its room only
-    // when its second character is there.
+    // Returns true if so many font units are wider than the width at the
+    // size, scaled as stringWidth scales them, so that the text stringWidth
+    // measures fits in its width.
+    private func wider(_ units: Int, _ width: Float) -> Bool {
+        return Float(units) * size / Float(unitsPerEm) > width
+    }
+
+    // Returns the number of characters that fit in the width of a kerned
+    // font: each with its kerning with the character drawn before it, as
+    // stringWidth measures it. A pair kerned wider takes its room only when
+    // its second character is there.
     private func getKernedFitChars(_ str: String, _ width: Float) -> Int {
-        var w = width
+        var units = 0
         var previous = -1
         var i = 0
         for scalar in str.unicodeScalars {
@@ -1070,8 +1225,8 @@ public class Font {
                 }
                 previous = gid
             }
-            w -= Float(advance)
-            if w < 0 {
+            units += advance
+            if wider(units, width) {
                 break
             }
             i += 1
@@ -1082,7 +1237,7 @@ public class Font {
     private func getCoreFontFitChars(
             _ str: String,
             _ width: Float) -> Int {
-        var w: Float = width
+        var units = 0
         let scalars = Array(str.unicodeScalars)
         var previous = -1
         var i: Int = 0
@@ -1092,15 +1247,14 @@ public class Font {
                 continue
             }
             let c1 = coreFontCode(scalars[i].value)
-            var advance = Float(metrics![c1 - 32][1])
+            units += Int(metrics![c1 - 32][1])
             // The kerning is with the character drawn before, as
             // stringWidth's is, and takes its room only when this one is there.
             if kernPairs && previous >= 0 {
-                advance += Float(kerning(previous, c1))
+                units += kerning(previous, c1)
             }
             previous = c1
-            w -= advance
-            if w < 0 {
+            if wider(units, width) {
                 return i
             }
             i += 1

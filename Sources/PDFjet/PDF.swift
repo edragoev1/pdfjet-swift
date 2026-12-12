@@ -22,7 +22,13 @@ public final class PDF {
     // é and e with its accent, which are two URIs
     private var uriActions = [[UInt8]: Int]()
     var groups = [OptionalContentGroup]()
+    var readGroups = [OCG]()  // The groups of pages that were read, in their objects
+    var readGroupNames = 0    // The groups named on pages that were read
+    var readStamps = 0        // The stamps named on pages that were read
     var states = [String : Int]()
+    var shadings = [String : Int]()   // The shadings of the gradients of SVG images, by their entries
+    var softMasks = [String : Int]()  // The graphics states of the fades of SVG images, by their masks
+    var readSoftMasks = [String : Page.ReadSoftMask]()  // The fades drawn on pages that were read, by their masks
     var stamps = [Stamp]()
     var compliance = Compliance.PDF_1_7
 
@@ -129,7 +135,7 @@ public final class PDF {
     // The digits of the number append(Int) writes, the most an Int has and its sign.
     private var digits = [UInt8](repeating: 0, count: 20)
     private var objOffset = [Int]()
-    private var producer = "PDFjet 9.2.3"
+    private var producer = "PDFjet 9.2.5"
     private var title: String?
     private var author: String?
     private var subject: String?
@@ -173,6 +179,9 @@ public final class PDF {
     // complete() collects them, so a detached page that was never added has
     // no part in the structure tree.
     private var annotElements = [StructElement]()
+    // The annotations of the pages read from a PDF, written when it is
+    // completed under the numbers their pages name
+    private var readAnnots = [Annotation]()
     // The elements of the Document element, by number.
     private var documentKids = [Int]()
     // The structure tree root, the parent tree and the Document element take
@@ -180,7 +189,7 @@ public final class PDF {
     private var structTreeRootNumber = 0
     private var parentTreeNumber = 0
     private var documentElementNumber = 0
-    private var contentStreamsCompression = true
+    private(set) var contentStreamsCompression = true
     var encryption: Encryption?
 
     // The first misuse of the API. Swift records it where Java throws, and
@@ -198,6 +207,7 @@ public final class PDF {
     struct OCG {
         let objNumber: Int
         let name: String
+        let visible: Bool
     }
 
     ///
@@ -731,8 +741,9 @@ public final class PDF {
         checkPDFA1Size(fonts.count + importedFontNames.count, PDF.MAX_PDFA1_DICT_ENTRIES, "the /Font resources")
         checkPDFA1Size(images.count + stamps.count + importedXObjectNames.count, PDF.MAX_PDFA1_DICT_ENTRIES,
                 "the /XObject resources")
-        checkPDFA1Size(states.count + importedExtGStateNames.count, PDF.MAX_PDFA1_DICT_ENTRIES,
+        checkPDFA1Size(states.count + softMasks.count + importedExtGStateNames.count, PDF.MAX_PDFA1_DICT_ENTRIES,
                 "the /ExtGState resources")
+        checkPDFA1Size(shadings.count, PDF.MAX_PDFA1_DICT_ENTRIES, "the /Shading resources")
         if fonts.count > 0 || importedFonts.count > 0 {
             append("/Font\n")
             append(Token.beginDictionary)
@@ -782,7 +793,7 @@ public final class PDF {
         }
         // The graphics states of a PDF that was read and those of the pages
         // go in the same dictionary.
-        if states.count > 0 || importedExtGStates.count > 0 {
+        if states.count > 0 || softMasks.count > 0 || importedExtGStates.count > 0 {
             append("/ExtGState <<\n")
             appendImportedEntries(importedExtGStates)
             for (state, number) in states.sorted(by: { $0.value < $1.value }) {
@@ -791,6 +802,25 @@ public final class PDF {
                 append(" <<")
                 append(state)
                 append(Token.endDictionary)
+            }
+            // The fades, each an object of its own, as its mask refers to an object
+            for number in softMasks.values.sorted() {
+                append("/SM")
+                append(number)
+                append(" ")
+                append(number)
+                append(" 0 R\n")
+            }
+            append(Token.endDictionary)
+        }
+        if shadings.count > 0 {
+            append("/Shading <<\n")
+            for (key, number) in shadings.sorted(by: { $0.value < $1.value }) {
+                append("/Sh")
+                append(number)
+                append(" << ")
+                append(key)
+                append(" >>\n")
             }
             append(Token.endDictionary)
         }
@@ -1219,7 +1249,7 @@ public final class PDF {
             append(Token.newline)
         }
 
-        if !groups.isEmpty {
+        if !groups.isEmpty || !readGroups.isEmpty {
             addOCProperties()
         }
 
@@ -1637,8 +1667,13 @@ public final class PDF {
             uriAction = addURIAction(uri)
         }
 
-        newObj()
-        annot.objNumber = getObjNumber()
+        if annot.readNumber > 0 {
+            newObj(annot.readNumber)
+            annot.objNumber = annot.readNumber
+        } else {
+            newObj()
+            annot.objNumber = getObjNumber()
+        }
 
         append(Token.beginDictionary)
         append("/Type /Annot\n")
@@ -1804,13 +1839,17 @@ public final class PDF {
     }
 
     private func addOCProperties() {
+        // The groups of the document, and those of pages that were read in
+        // their objects, which addObjects added
+        let groups = self.groups.map { OCG(objNumber: $0.objNumber, name: $0.name!, visible: $0.visible) }
+                + readGroups
         var list = [OCG]()
         var buf = String()
-        for ocg in self.groups {
+        for ocg in groups {
             buf.append(" ")
             buf.append(String(ocg.objNumber))
             buf.append(" 0 R")
-            list.append(OCG(objNumber: ocg.objNumber, name: ocg.name!))
+            list.append(ocg)
         }
         // The groups are in the order of their names, by the UTF-16 code
         // units as in every port, and those of the same name in the order
@@ -1854,7 +1893,7 @@ public final class PDF {
         // The groups hidden by default, for the viewers that read the
         // configuration and not the usage of each group
         var off = String()
-        for ocg in self.groups where !ocg.visible {
+        for ocg in groups where !ocg.visible {
             off.append(" ")
             off.append(String(ocg.objNumber))
             off.append(" 0 R")
@@ -2029,6 +2068,9 @@ public final class PDF {
         if pagesObjNumber == 0 {
             addAllPages(addResourcesObject())
             addPagesObject()
+        }
+        for annotation in readAnnots {
+            _ = addAnnotationObject(annotation, -1)
         }
 
         var structTreeRootObjNumber = 0
@@ -3491,8 +3533,29 @@ public final class PDF {
                 if PDF.isReference(value, j) {
                     let number = Int(value[j])!
                     if numbers[number] == nil {
-                        if number >= 1 && number <= objects.count && objects[number - 1].writtenNumber != 0 {
+                        if number >= 1 && number <= objects.count, let written = objects[number - 1].annotation {
+                            // An annotation of a page that was read, written
+                            // at complete. Each merge writes a copy of its
+                            // own: an annotation is in the /Annots of one page
+                            // only (ISO 32000-1, 12.5.2), and the objects can
+                            // be merged again, or into another PDF, where the
+                            // number of the one annotation was taken over
+                            // (review of 11 December 2026, A).
+                            let annotation = written.copy()
+                            annotation.readNumber = reserveObjNumber()
+                            readAnnots.append(annotation)
+                            numbers[number] = annotation.readNumber
+                        } else if number >= 1 && number <= objects.count && objects[number - 1].writtenNumber != 0 {
                             numbers[number] = objects[number - 1].writtenNumber
+                        } else if number >= 1 && number <= objects.count, let group = objects[number - 1].group,
+                                group.owner === self {
+                            // A group of this document drawn on pages that were read:
+                            // the group itself, written now if no page of the
+                            // document drew it
+                            if !group.isWritten {
+                                group.write()
+                            }
+                            numbers[number] = group.objNumber
                         } else if isMergedObject(number, objects, mergedPages) {
                             numbers[number] = reserveObjNumber()
                             queue.append(objects[number - 1])
@@ -3505,8 +3568,17 @@ public final class PDF {
             i += 1
         }
 
-        for obj in queue where !mergedPages.contains(obj.number) {
-            addMergedObject(obj, numbers[obj.number]!, renumbered(values[obj.number]!, numbers))
+        for obj in queue {
+            if !mergedPages.contains(obj.number) {
+                addMergedObject(obj, numbers[obj.number]!, renumbered(values[obj.number]!, numbers))
+            }
+            if let group = obj.group {
+                // A group of another document, drawn on pages that were read
+                readGroups.append(OCG(objNumber: numbers[obj.number]!, name: group.name ?? "", visible: group.visible))
+            }
+        }
+        for page in pageObjects {
+            addReadDestinations(page, numbers[page.number]!)
         }
         for obj in queue where mergedPages.contains(obj.number) {
             pages.append(Page(self, numbers[obj.number]!, renumbered(values[obj.number]!, numbers)))
@@ -3838,7 +3910,9 @@ public final class PDF {
     /// Adds objects read from an existing PDF to this document. The objects
     /// keep their numbers and are written as they are, so they are added
     /// before any font, image or page of this document, and an encrypted PDF
-    /// cannot take them. Their page tree is the page tree of this document, so
+    /// cannot take them. A stamp, a group of optional content or the fade of an
+    /// SVG gradient drawn on their pages is among them, added by Page.complete.
+    /// Their page tree is the page tree of this document, so
     /// it can have no pages of its own, before or after them, and it cannot be
     /// a PDF/UA or PDF/A document, as the pages were not made for its
     /// compliance.
@@ -4431,8 +4505,36 @@ public final class PDF {
         addObjectsToPDF(unique)
     }
 
+    // Makes the destinations added to a page read from a PDF known to this PDF,
+    // which writes the page under the number: a copy of each, as the page can
+    // be merged again or into another PDF. The first of a name is the one a
+    // link goes to, as it is for the pages of this document. A bookmark's
+    // destination, which only its bookmark uses, is left as it was.
+    private func addReadDestinations(_ page: PDFobj, _ number: Int) {
+        for destination in page.destinations {
+            let name = [UInt8](destination.name!.utf8)
+            if !destination.bookmark && destinations[name] == nil {
+                let copied = Destination(destination.name!, destination.xPosition, destination.yPosition)
+                copied.pageObjNumber = number
+                destinations[name] = copied
+            }
+        }
+    }
+
     private func addObjectsToPDF(_ objects: [PDFobj]) {
         for obj in objects {
+            if let group = obj.group {
+                // A group drawn on pages that were read, listed in the /OCProperties
+                readGroups.append(OCG(objNumber: obj.number, name: group.name ?? "", visible: group.visible))
+            }
+            addReadDestinations(obj, obj.number)
+            if let annotation = obj.annotation {
+                // Its number stays taken for the annotation, written at complete.
+                annotation.readNumber = obj.number
+                readAnnots.append(annotation)
+                setObjOffset(obj.number, 0)
+                continue
+            }
             obj.dict = generationZero(obj.dict)
             if obj.dict.isEmpty && obj.stream == nil {
                 // A number that the PDF that was read has no object for stays a

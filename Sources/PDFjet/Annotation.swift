@@ -34,6 +34,9 @@ class Annotation {
             "0.2 0.4 l\nh\n0.3 0.66 m\n0.7 0.66 l\n0.3 0.53 m\n0.7 0.53 l\nS\n"
 
     var objNumber: Int = 0
+    // The number of an annotation of a page read from a PDF, which the page
+    // names in its /Annots before the annotation is written; 0 for any other
+    var readNumber: Int = 0
     var annotationType: String?
     var x1: Float = 0.0
     var y1: Float = 0.0
@@ -82,6 +85,22 @@ class Annotation {
     func joining(_ link: StructElement?) -> Annotation {
         linkElement = link
         return self
+    }
+
+    // Returns a copy of this annotation, whose fields are its own: for each
+    // merge of an annotation of a page that was read.
+    func copy() -> Annotation {
+        let copied = Annotation(annotationType, x1, y1, x2, y2, vertices, fillColor, opacity, title, contents,
+                uri, key, language, actualText, altDescription)
+        copied.actualText = actualText
+        copied.altDescription = altDescription
+        copied.objNumber = objNumber
+        copied.readNumber = readNumber
+        copied.fileAttachment = fileAttachment
+        copied.linkElement = linkElement
+        copied.hitSize = hitSize
+        copied.structParentWritten = structParentWritten
+        return copied
     }
 
     // A link from x1, y1 to x2, y2, to the uri or to the destination named

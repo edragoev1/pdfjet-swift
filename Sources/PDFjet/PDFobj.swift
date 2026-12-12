@@ -45,6 +45,16 @@ public final class PDFobj {
     // read uses, like a stamp: this object stands for it among the objects,
     // and only merge reads the number
     var writtenNumber = 0
+    // The group of the document that this object, a copy of it in the objects
+    // of pages that were read, is: addObjects lists it in the /OCProperties,
+    // and merge takes the group for it
+    var group: OptionalContentGroup?
+    // The annotation of a page that was read that this object stands for,
+    // written when the PDF is completed under the number it is given then
+    var annotation: Annotation?
+    // The destinations added to the page read from a PDF that this object
+    // is, which a link goes to under the number the page is written with
+    var destinations = [Destination]()
     // The soft mask and the stencil mask of an image that was read, held by
     // the image, as the other objects are held weakly: copied after the list
     // read() returned was let go, it lost them (the review of 28 October 2026)
@@ -1266,6 +1276,59 @@ public final class PDFobj {
         return [String(obj.number), "0", "R"]
     }
 
+    // Adds the reference to the /Annots of this page: to its array, to the array
+    // that is an object of its own, or to a new one. Returns false when the
+    // /Annots is neither.
+    final func addAnnotReference(_ number: Int, _ objects: [PDFobj]) -> Bool {
+        let reference = [String(number), "0", "R"]
+        let i = entryIndexOf("/Annots")
+        if i == -1 {
+            guard let end = dict.lastIndex(of: ">>") else {
+                return false
+            }
+            dict.insert(contentsOf: ["/Annots", "["] + reference + ["]"], at: end)
+            return true
+        }
+        if tokenAt(dict, i + 1) == "[" {
+            let end = PDFobj.closingBracket(dict, i + 1)
+            if end == -1 {
+                return false
+            }
+            dict.insert(contentsOf: reference, at: end)
+            return true
+        }
+        guard PDF.isReference(dict, i + 1), let array = objectAt(objects, dict[i + 1]),
+                let open = array.dict.firstIndex(of: "[") else {
+            return false
+        }
+        let end = PDFobj.closingBracket(array.dict, open)
+        if end == -1 {
+            return false
+        }
+        array.dict.insert(contentsOf: reference, at: end)
+        return true
+    }
+
+    // Returns the index of the "]" that closes the array opened at the index,
+    // whose annotations can be dictionaries and arrays, or -1.
+    private static func closingBracket(_ tokens: [String], _ open: Int) -> Int {
+        var depth = 0
+        var j = open
+        while j < tokens.count {
+            let token = tokens[j]
+            if token == "[" || token == "<<" {
+                depth += 1
+            } else if token == "]" || token == ">>" {
+                depth -= 1
+                if depth == 0 {
+                    return token == "]" ? j : -1
+                }
+            }
+            j += 1
+        }
+        return -1
+    }
+
     // Returns the lower left corner of the /MediaBox of this page, or 0, 0 when
     // it has none that is four numbers.
     final func mediaBoxOrigin() -> (x: Float, y: Float) {
@@ -1385,11 +1448,13 @@ public final class PDFobj {
         return maxGSNumber
     }
 
-    // Returns the largest number of the /GS, /Fm and /OC names in the resources
-    // of this page, or 0, so that the names of what is drawn on it are not
-    // those of what it holds. They are all read from the objects of the PDF, in
-    // the resources or in an /ExtGState, /XObject or /Properties dictionary
-    // that is an object of its own.
+    // Returns the largest number of the /GS, /Fm, /OC, /Sh and /SM names in the
+    // resources of this page, or 0, so that the names of what is drawn on it are
+    // not those of what it holds. They are all read from the objects of the PDF,
+    // in the resources or in an /ExtGState, /XObject, /Properties or /Shading
+    // dictionary that is an object of its own. A page with a /Sh1, as one PDFjet
+    // drew a gradient on, had the name of a gradient drawn on it taken, and the
+    // gradient drew the page's own shading.
     final func maxResourceNumber() -> Int {
         guard let readObjects = readObjects else {
             return 0
@@ -1412,7 +1477,7 @@ public final class PDFobj {
         }
         var maximum = PDFobj.maxNameNumber(tokens)
         for (i, token) in tokens.enumerated()
-                where (token == "/ExtGState" || token == "/XObject" || token == "/Properties")
+                where (token == "/ExtGState" || token == "/XObject" || token == "/Properties" || token == "/Shading")
                     && PDF.isReference(tokens, i + 1) {
             if let entries = readObjects.object(Int(tokens[i + 1])!) {
                 maximum = max(maximum, PDFobj.maxNameNumber(entries.dict))
@@ -1421,12 +1486,13 @@ public final class PDFobj {
         return maximum
     }
 
-    // Returns the largest number of the names in the tokens that are /GS, /Fm
-    // or /OC and one to nine digits, or 0.
+    // Returns the largest number of the names in the tokens that are /GS, /Fm,
+    // /OC, /Sh or /SM and one to nine digits, or 0.
     private static func maxNameNumber(_ tokens: [String]) -> Int {
         var maximum = 0
         for token in tokens
-                where (token.hasPrefix("/GS") || token.hasPrefix("/Fm") || token.hasPrefix("/OC"))
+                where (token.hasPrefix("/GS") || token.hasPrefix("/Fm") || token.hasPrefix("/OC")
+                    || token.hasPrefix("/Sh") || token.hasPrefix("/SM"))
                     && isGSName("/GS" + token.dropFirst(3)) {
             maximum = max(maximum, Int(token.dropFirst(3))!)
         }

@@ -283,12 +283,20 @@ public class Page {
         // The content of the page is drawn first, in a q and a Q of its own,
         // so that what it leaves set, a scale or a text rendering mode, does
         // not change what is drawn after it; and a page with no content gets
-        // this one (review of 12 October 2026, F2).
+        // this one (review of 12 October 2026, F2). The stamps, groups of
+        // optional content and fades drawn on it are added to the objects,
+        // once for the pages of the same objects.
         restoreGraphicsState()
         checkBalanced()
         for resource in readResources {
             var value = resource.value
-            if resource.number != 0 {
+            if let mask = resource.source as? ReadSoftMask {
+                value = addSoftMaskObjects(mask, &objects)
+            } else if let stamp = resource.source as? Stamp {
+                value = stamp.addToObjects(&objects)
+            } else if let group = resource.source as? OptionalContentGroup {
+                value = group.addToObjects(&objects)
+            } else if resource.number != 0 {
                 let written = PDFobj()
                 written.setNumber(objects.count + 1)
                 written.writtenNumber = resource.number
@@ -300,6 +308,33 @@ public class Page {
         if !pageObj!.wrapContents(Array("q\n".utf8), Array("Q\n".utf8) + self.buf, &objects) {
             pdf.fail("The /Contents of the page is not a stream or an array of streams: nothing can be drawn on it.")
         }
+        // The annotations join the page's own, each under a number of the
+        // objects that is written with the PDF, at the corner of the /MediaBox
+        // as the content is. They were lost without a word (9.2.4).
+        let origin = pageObj!.mediaBoxOrigin()
+        for annotation in annots {
+            annotation.x1 += origin.x
+            annotation.x2 += origin.x
+            annotation.y1 += origin.y
+            annotation.y2 += origin.y
+            let placeholder = PDFobj()
+            placeholder.setNumber(objects.count + 1)
+            placeholder.annotation = annotation
+            objects.append(placeholder)
+            if !pageObj!.addAnnotReference(placeholder.getNumber(), objects) {
+                pdf.fail("The /Annots of the page is not an array: no annotation can be added to it.")
+            }
+        }
+        annots.removeAll()
+        // The destinations of the page are known to the PDF the objects are
+        // added to or merged into, under the number of the page there: a link
+        // to one failed complete (review of 11 December 2026, B).
+        for destination in destinations {
+            destination.xPosition += origin.x
+            destination.yPosition += origin.y
+            pageObj!.destinations.append(destination)
+        }
+        destinations.removeAll()
     }
 
     // Returns the name for a resource of the PDF on this page, and keeps it for
@@ -310,12 +345,39 @@ public class Page {
     // (review of 30 October 2026, B2).
     final func resourceName(
             _ category: String, _ prefix: String, _ n: Int, _ value: [String], _ number: Int) -> String {
+        return readResourceName(category, prefix, n, value, number, nil)
+    }
+
+    // Returns the name, the prefix and the number, of what complete adds to
+    // the objects of this page that was read: a fade, a stamp or a group.
+    final func readResourceName(_ category: String, _ prefix: String, _ n: Int, _ source: AnyObject) -> String {
+        return readResourceName(category, prefix, n, [], 0, source)
+    }
+
+    // Returns true for an object that is among the objects.
+    static func inObjects(_ obj: PDFobj?, _ objects: [PDFobj]) -> Bool {
+        guard let obj = obj else {
+            return false
+        }
+        return obj.number <= objects.count && objects[obj.number - 1] === obj
+    }
+
+    // Returns the number as it is written, 0 for one that cannot be.
+    static func number(_ value: Float) -> String {
+        return FastFloat.isWritable(value) ? String(decoding: FastFloat.toByteArray(value), as: UTF8.self) : "0"
+    }
+
+    // Returns the name of the resource, the prefix and the number, and keeps
+    // the resource under it on a page that was read.
+    private func readResourceName(_ category: String, _ prefix: String, _ n: Int, _ value: [String],
+            _ number: Int, _ source: AnyObject?) -> String {
         if pageObj == nil {
             return prefix + String(n)
         }
         let name = prefix + String(resourceBase + n)
         if !readResources.contains(where: { $0.name == name }) {
-            readResources.append(ReadResource(category: category, name: name, value: value, number: number))
+            readResources.append(
+                    ReadResource(category: category, name: name, value: value, number: number, source: source))
         }
         return name
     }
@@ -767,7 +829,9 @@ public class Page {
                     }
                 }
             }
-        } else if needsShaping(font, scalars) || !appendPlainGlyphs(font, scalars) {
+        } else if let glyphs = font.ligatedScalars(scalars) {
+            appendLigatedGlyphs(font, scalars, glyphs)
+        } else if Page.needsShaping(font, scalars) || !appendPlainGlyphs(font, scalars) {
             // The marks are moved to where the GPOS table of the font puts
             // them, the characters Bidi mirrored, each after an RLM, are given
             // the characters they stand for as actual text, and a zero width
@@ -1040,6 +1104,45 @@ public class Page {
         return font.unicodeToGID[codePoint]
     }
 
+    // Draws the glyphs of text that needs no shaping, with its ligatures. A
+    // glyph copied as another text, a ligature's or a character's, is drawn in
+    // a span with its own text as its actual text.
+    private func appendLigatedGlyphs(_ font: Font, _ scalars: [Unicode.Scalar], _ glyphs: [LigatedGlyph]) {
+        let owns = ownsFont(font)
+        for g in glyphs {
+            var another = false
+            var text = ""
+            if g.end - g.start == 1 {
+                let c = Int(scalars[g.start].value)
+                if owns {
+                    font.useChar(c, g.gid)
+                }
+                another = font.drawnAsAnother(c)
+                if another {
+                    text = Page.textOf(font, c)
+                }
+            } else {
+                text.unicodeScalars.append(contentsOf: scalars[g.start..<g.end])
+                if let program = font.program {
+                    if owns {
+                        another = program.useLigature(g.gid, text)
+                    } else {
+                        another = program.ligatureDrawnAsAnother(g.gid, text)
+                    }
+                }
+            }
+            if !another {
+                appendGlyph(font, g.gid)
+                continue
+            }
+            append("> Tj\n/Span <</ActualText <")
+            append(Page.toUTF16Hex(text))
+            append(">>> BDC\n<")
+            appendGlyph(font, g.gid)
+            append("> Tj\nEMC\n<")
+        }
+    }
+
     // Draws the glyphs of text that needs no shaping, and returns true. It
     // draws nothing and returns false when a glyph is drawn for another
     // character too, which is drawn in a span of its own.
@@ -1280,7 +1383,7 @@ public class Page {
     // the character as its actual text. Marks start at U+0300, so
     // most text is looked at once, with no more than two comparisons and the
     // lookup of its glyph for each character.
-    private func needsShaping(_ font: Font, _ scalars: [Unicode.Scalar]) -> Bool {
+    static func needsShaping(_ font: Font, _ scalars: [Unicode.Scalar]) -> Bool {
         // The font's tables read once, not for each character; a character
         // the font lacks is one Font's lacks says it lacks
         let hasMarks = font.gpos != nil
@@ -1497,6 +1600,117 @@ public class Page {
         append(resourceName("/ExtGState", "/GS", n!, value, 0))
         append(" gs\n")
         return self
+    }
+
+    // Returns the name of the shading of the entries in the resources, /Sh1
+    // and on, one name for each shading however often it is drawn: the
+    // gradients of SVG images.
+    func shadingName(_ shading: String) -> String {
+        var n = pdf.shadings[shading]
+        if n == nil {
+            n = pdf.shadings.count + 1
+            pdf.shadings[shading] = n
+        }
+        let value = ["<<"] + shading.split(separator: " ", omittingEmptySubsequences: false).map(String.init) + [">>"]
+        return resourceName("/Shading", "/Sh", n!, value, 0)
+    }
+
+    // Returns the name in the resources of the graphics state whose soft mask
+    // is the luminosity of the shading of the entries, painted with the
+    // content in the box: the fade of a gradient of an SVG image, whose
+    // opacity changes from stop to stop. The mask is a transparency group, a
+    // form XObject of its own, and the graphics state another object, which
+    // refers to it; one of each for each mask however often it is drawn, /SM
+    // and the number of the graphics state. On a page that was read they are
+    // added to the objects at complete, and the name is past those the page
+    // holds.
+    func softMaskName(_ shading: String, _ content: String, _ box: [Float]) -> String {
+        var buf = [UInt8]()
+        buf.reserveCapacity(64)
+        for (i, v) in box.enumerated() {
+            if i > 0 {
+                buf.append(UInt8(ascii: " "))
+            }
+            FastFloat.append(v, to: &buf)
+        }
+        let bbox = String(decoding: buf, as: UTF8.self)
+        let key = bbox + "\n" + content + "\n" + shading
+        if pageObj != nil {
+            var mask = pdf.readSoftMasks[key]
+            if mask == nil {
+                mask = ReadSoftMask(pdf.readSoftMasks.count + 1, bbox, content, shading)
+                pdf.readSoftMasks[key] = mask
+            }
+            return readResourceName("/ExtGState", "/SM", mask!.n, mask!)
+        }
+        var n = pdf.softMasks[key]
+        if n == nil {
+            var stream = Array(content.utf8)
+            if pdf.contentStreamsCompression {
+                var compressed = [UInt8]()
+                FlateEncode(&compressed, stream, pdf.flateMemory)
+                stream = compressed
+            }
+            stream = pdf.encrypted(stream)
+            pdf.newObj()
+            pdf.append("<<\n/Type /XObject\n/Subtype /Form\n/BBox [")
+            pdf.append(bbox)
+            pdf.append("]\n/Group << /S /Transparency /CS /DeviceGray >>\n/Resources << /Shading << /Sh1 << ")
+            pdf.append(shading)
+            pdf.append(" >> >> >>\n")
+            if pdf.contentStreamsCompression {
+                pdf.append("/Filter /FlateDecode\n")
+            }
+            pdf.append("/Length ")
+            pdf.append(stream.count)
+            pdf.append("\n>>\nstream\n")
+            pdf.append(stream)
+            pdf.append("\nendstream\n")
+            pdf.endObj()
+            let group = pdf.getObjNumber()
+            pdf.newObj()
+            pdf.append("<< /Type /ExtGState /SMask << /Type /Mask /S /Luminosity /G ")
+            pdf.append(group)
+            pdf.append(" 0 R >> >>\n")
+            pdf.endObj()
+            n = pdf.getObjNumber()
+            pdf.softMasks[key] = n
+        }
+        return resourceName("/ExtGState", "/SM", n!, [], n!)
+    }
+
+    // Adds the transparency group and the graphics state of the fade to the
+    // objects, once for all the pages drawn on of the same objects, and returns
+    // a reference to the graphics state.
+    private func addSoftMaskObjects(_ mask: ReadSoftMask, _ objects: inout [PDFobj]) -> [String] {
+        if let state = mask.state, Page.inObjects(state, objects) {
+            return [String(state.number), "0", "R"]
+        }
+        var stream = Array(mask.content.utf8)
+        let group = PDFobj()
+        group.number = objects.count + 1
+        group.dict = ["<<", "/Type", "/XObject", "/Subtype", "/Form", "/BBox", "["]
+        group.dict += mask.bbox.split(separator: " ", omittingEmptySubsequences: false).map(String.init)
+        group.dict += ["]", "/Group", "<<", "/S", "/Transparency", "/CS", "/DeviceGray", ">>",
+                "/Resources", "<<", "/Shading", "<<", "/Sh1", "<<"]
+        group.dict += mask.shading.split(separator: " ", omittingEmptySubsequences: false).map(String.init)
+        group.dict += [">>", ">>", ">>"]
+        if pdf.contentStreamsCompression {
+            var compressed = [UInt8]()
+            FlateEncode(&compressed, stream, pdf.flateMemory)
+            stream = compressed
+            group.dict += ["/Filter", "/FlateDecode"]
+        }
+        group.dict += ["/Length", String(stream.count), ">>"]
+        group.stream = stream
+        objects.append(group)
+        let state = PDFobj()
+        state.number = objects.count + 1
+        state.dict = ["<<", "/Type", "/ExtGState", "/SMask", "<<", "/Type", "/Mask", "/S", "/Luminosity",
+                "/G", String(group.number), "0", "R", ">>", ">>"]
+        objects.append(state)
+        mask.state = state
+        return [String(state.number), "0", "R"]
     }
 
     /// Restores the last saved graphics state. Please see Example_30.
@@ -4236,5 +4450,25 @@ public class Page {
         let name: String
         let value: [String]
         let number: Int
+        let source: AnyObject?  // A fade, a stamp or a group, whose objects complete adds to the objects
+    }
+
+    // The fade of a gradient of an SVG image drawn on pages that were read. Its
+    // transparency group and its graphics state are added to the objects at
+    // complete, after those of the PDF that was read, which keep their numbers:
+    // written when it was drawn, the objects could no longer be added.
+    final class ReadSoftMask {
+        let n: Int  // The number of its name, past those the page holds
+        let bbox: String
+        let content: String
+        let shading: String
+        var state: PDFobj?  // The graphics state, once it is added to the objects
+
+        init(_ n: Int, _ bbox: String, _ content: String, _ shading: String) {
+            self.n = n
+            self.bbox = bbox
+            self.content = content
+            self.shading = shading
+        }
     }
 }   // End of Page.swift

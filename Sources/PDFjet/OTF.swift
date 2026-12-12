@@ -57,6 +57,7 @@ class OTF {
 
     var unicodeToGID = GlyphMap()
     var gpos: FontTable?    // Read when a mark is first drawn, by GPOS
+    var gsub: FontTable?    // Read when the ligatures are turned on
 
     // Reads the font from a stream of its file.
     convenience init(_ stream: InputStream) throws {
@@ -107,6 +108,7 @@ class OTF {
             else if table.name == "post" { try post(table) }
             else if table.name == "CFF " { try CFF_(table) }
             else if table.name == "GPOS" { gpos = table }
+            else if table.name == "GSUB" { gsub = table }
             else if table.name == "maxp" { numGlyphs = tableUInt16(table, 4) ?? 0 }
             else if table.name == "cmap" { cmapTable = table }
             else if table.name == "loca" { loca = table }
@@ -150,7 +152,8 @@ class OTF {
         // font, was embedded as TrueType, which viewers could not use (review
         // of 17 October 2026)
         if !cff && glyf == nil {
-            throw OTF.fontError("no outlines PDFjet can embed, a glyf or a CFF table: a CFF2 font is not supported")
+            throw OTF.fontError("no outlines PDFjet can embed, a glyf or a CFF table: " +
+                "a variable .otf, of CFF2 outlines, is loaded with VariableFont")
         }
         // The name goes into the PDF as the name of the font.
         if fontName == nil || !FontWriter.isFontName(Array(fontName!.utf8)) {

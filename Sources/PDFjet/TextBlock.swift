@@ -776,6 +776,16 @@ public class TextBlock : Drawable {
         if !font.measuresByRuns() {
             return false
         }
+        // Words joined at a zero width space, with no space between them, may
+        // make a ligature of the end of one and the start of the next
+        if font.ligates() && line.unicodeScalars.contains("\u{200B}") {
+            return false
+        }
+        // A line that needs shaping, a mark or a joiner anywhere in it, is drawn
+        // with no ligatures, though a word of it alone would have them
+        if font.ligates() && Page.needsShaping(font, Array(line.unicodeScalars)) {
+            return false
+        }
         guard let fallback = fallbackFont, !fallback.isCJK, fallback !== font else {
             return true
         }
