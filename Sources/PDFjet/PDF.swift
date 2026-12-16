@@ -135,7 +135,7 @@ public final class PDF {
     // The digits of the number append(Int) writes, the most an Int has and its sign.
     private var digits = [UInt8](repeating: 0, count: 20)
     private var objOffset = [Int]()
-    private var producer = "PDFjet 9.2.7"
+    private var producer = "PDFjet 9.2.9"
     private var title: String?
     private var author: String?
     private var subject: String?
@@ -149,6 +149,9 @@ public final class PDF {
     // that was drawn on lost its fields, and viewers showed none of their
     // values (Stefan Ostermann's fork of PDFjet, 19 October 2026).
     private var acroForm: [String]? = nil
+    // The /Info of the PDF whose objects were added: its title, author,
+    // subject, keywords and creator stay, unless this document sets them.
+    private var readInfo: [String]? = nil
     private var pageLayout: PageLayout?
     private var pageMode: PageMode?
     private(set) var language: String = "en-US"
@@ -748,8 +751,13 @@ public final class PDF {
             append("/Font\n")
             append(Token.beginDictionary)
             appendImportedEntries(importedFonts)
+            var named = Set<Int>()
             for font in fonts where !font.outlinesOnly() {
-                // A font drawGlyphs alone drew with, as outlines, is not written
+                // A font drawGlyphs alone drew with, as outlines, is not written;
+                // fonts of one face share one object, named once
+                if !named.insert(font.objNumber).inserted {
+                    continue
+                }
                 append("/F")
                 append(font.objNumber)
                 append(Token.space)
@@ -1151,6 +1159,11 @@ public final class PDF {
         appendInfoText("/Subject", subject)
         appendInfoText("/Keywords", keywords)
         appendInfoText("/Creator", creator)
+        appendReadInfo("/Title", title)
+        appendReadInfo("/Author", author)
+        appendReadInfo("/Subject", subject)
+        appendReadInfo("/Keywords", keywords)
+        appendReadInfo("/Creator", creator)
         appendInfoText("/Producer", producer)
         appendInfoString("/CreationDate", Array(getDate().utf8))
         append(Token.endDictionary)
@@ -1165,6 +1178,26 @@ public final class PDF {
                 .replacingOccurrences(of: "-", with: "")
                 .replacingOccurrences(of: "T", with: "")
                 .replacingOccurrences(of: ":", with: "")
+    }
+
+    /// Appends the entry of the information dictionary of the PDF whose
+    /// objects were added, as it was read, when this document does not set it
+    /// and its value is a string.
+    private func appendReadInfo(_ key: String, _ text: String?) {
+        guard text == nil, let readInfo = readInfo else {
+            return
+        }
+        let i = PDF.entryIndex(readInfo, key)
+        if i == -1 || i + 1 >= readInfo.count {
+            return
+        }
+        let value = readInfo[i + 1]
+        if value.hasPrefix("(") || (value.hasPrefix("<") && value != "<<") {
+            append(key)
+            append(" ")
+            append(value)
+            append("\n")
+        }
     }
 
     /// Appends an entry of the information dictionary with the text, unless
@@ -1927,8 +1960,7 @@ public final class PDF {
             return
         }
         if page.added {
-            fail("The page was already added to the PDF.")
-            return
+            return  // Page(pdf, size) adds it: adding it again changes nothing
         }
         if pagesObjNumber != 0 {
             // The page tree of the objects that addObjects wrote does not list it.
@@ -2653,6 +2685,9 @@ public final class PDF {
         if let root = PDF.objectNumbered(sorted, String(trailerRoot(trailer))) {
             root.root = true
         }
+        if let info = PDF.objectNumbered(sorted, String(trailerEntry(trailer, "/Info"))) {
+            info.info = true
+        }
         let readObjects = ReadObjects(sorted)
         for obj in sorted {
             obj.readObjects = readObjects
@@ -2677,11 +2712,17 @@ public final class PDF {
     // 0. The trailer is the dictionary after the cross-reference table, or that
     // of the cross-reference stream.
     private func trailerRoot(_ trailer: PDFobj?) -> Int {
+        return trailerEntry(trailer, "/Root")
+    }
+
+    // Returns the number of the object that the entry of the trailer names, or
+    // 0.
+    private func trailerEntry(_ trailer: PDFobj?, _ key: String) -> Int {
         guard let trailer = trailer, let open = trailer.dict.firstIndex(of: "<<") else {
             return 0
         }
         let tokens = Array(trailer.dict[open...])
-        let i = PDF.entryIndex(tokens, "/Root")
+        let i = PDF.entryIndex(tokens, key)
         if i == -1 || !PDF.isReference(tokens, i + 1) {
             return 0
         }
@@ -3462,6 +3503,39 @@ public final class PDF {
         mergePages(objects, listed)
     }
 
+    ///
+    /// Adds the pages of a document that was read with read(from:) after the
+    /// pages of this document, all but the listed ones: this is how pages are
+    /// deleted from a PDF. To delete pages 2 and 5 of a document:
+    ///
+    ///     let objects = try pdf.read(from: stream)
+    ///     try pdf.mergeExcept(objects, [2, 5])
+    ///     try pdf.complete()
+    ///
+    /// merge(objects, [3, 1, 2]) puts the pages in another order, and a page of
+    /// this document made with Page(pdf, size) between two merges is a page
+    /// inserted between them. The pages are merged as merge(objects) merges all
+    /// of them, and a link to a page that is left out leads nowhere. A page
+    /// number that the document does not have is refused.
+    ///
+    /// - Parameter objects: the objects of the document, as read(from:) returns them.
+    /// - Parameter pageNumbers: the numbers of the pages to leave out, counted from 1.
+    /// - Throws: PDFjetError when the pages cannot be merged into this document.
+    ///
+    public func mergeExcept(_ objects: [PDFobj], _ pageNumbers: [Int]) throws {
+        try checkMerge(objects)
+        let pageObjects = getPageObjects(from: objects)
+        for number in pageNumbers where number < 1 || number > pageObjects.count {
+            try refuse("The document has no page \(number).")
+        }
+        let left = Set(pageNumbers)
+        var listed = [PDFobj]()
+        for (i, page) in pageObjects.enumerated() where !left.contains(i + 1) {
+            listed.append(page)
+        }
+        mergePages(objects, listed)
+    }
+
     // Refuses a merge that would break this document.
     private func checkMerge(_ objects: [PDFobj]) throws {
         if completed {
@@ -3683,7 +3757,7 @@ public final class PDF {
     }
 
     // Where the value of the object is in its tokens.
-    private static func valueRange(_ obj: PDFobj) -> Range<Int> {
+    static func valueRange(_ obj: PDFobj) -> Range<Int> {
         let dict = obj.dict
         let start = (dict.count >= 3 && dict[2] == "obj") ? 3 : 0
         var end = dict.count
@@ -3827,7 +3901,7 @@ public final class PDF {
     }
 
     // Sets the value of an entry of the dictionary, adding the entry at its end.
-    private static func setEntry(_ tokens: inout [String], _ key: String, _ value: [String]) {
+    static func setEntry(_ tokens: inout [String], _ key: String, _ value: [String]) {
         if tokens.isEmpty || tokens[0] != "<<" {
             return
         }
@@ -3941,8 +4015,19 @@ public final class PDF {
         // Its references take generation 0, as every object's does (review of
         // 20 October 2026): "7 1 R" named an object the PDF no longer had
         self.acroForm = PDF.acroFormOf(objects).map { generationZero($0) }
+        self.readInfo = PDF.infoOf(objects)
         FontObjects.complete(objects)
         addObjectsToPDF(objects)
+    }
+
+    // Returns the dictionary of the information object of the objects, the
+    // one that the trailer's /Info names, or nil.
+    private static func infoOf(_ objects: [PDFobj]) -> [String]? {
+        for obj in objects where obj.info {
+            let tokens = valueOf(obj)
+            return tokens.first == "<<" ? tokens : nil
+        }
+        return nil
     }
 
     // Returns the value of the /AcroForm entry of the catalog of the objects, a
